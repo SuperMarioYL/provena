@@ -23,13 +23,37 @@ from pathlib import Path
 from typing import ClassVar, Protocol, runtime_checkable
 
 
+def _split_lines(text: str) -> list[str]:
+    """Split ``text`` into tokenizer-aligned lines (CR, LF, CRLF only).
+
+    ``str.splitlines()`` also treats form feed, ``\\v``, ``\\x1c-\\x1e``,
+    ``\\x85`` and Unicode separators (``\\u2028``/``\\u2029``) as line breaks,
+    while Python's tokenizer (and therefore ``ast`` line numbers) recognises
+    only CR, LF and CRLF. Normalising CRLF/CR to LF and splitting on LF alone
+    keeps hashing and span indices aligned with AST line numbers.
+    """
+    normalised = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalised:
+        return []
+    lines = normalised.split("\n")
+    # A trailing newline terminates the last line; it does not start a new one.
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def line_count(text: str) -> int:
+    """Number of tokenizer-aligned lines in ``text``."""
+    return len(_split_lines(text))
+
+
 def fingerprint_text(text: str) -> str:
     """Stable sha256 of ``text`` for mutation diffing.
 
     Line-trailing whitespace is stripped so a re-save that only changes
     trailing whitespace is not reported as a mutation.
     """
-    normalised = "\n".join(line.rstrip() for line in text.splitlines())
+    normalised = "\n".join(line.rstrip() for line in _split_lines(text))
     return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
 
 
@@ -40,15 +64,20 @@ def fingerprint_span(text: str, start_line: int, end_line: int) -> str:
     file (e.g. the git-HEAD version), so ``check`` can compare the recorded
     baseline against the working-tree content the span points at.
     """
-    lines = text.splitlines()
+    lines = _split_lines(text)
     start = max(0, start_line - 1)
     end = max(start, end_line)
     return fingerprint_text("\n".join(lines[start:end]))
 
 
+def _read_file(path: str) -> str:
+    """Read ``path`` as UTF-8 text."""
+    return Path(path).read_text(encoding="utf-8")
+
+
 def _read_span(path: str, start_line: int, end_line: int) -> str:
     """Read lines ``start_line..end_line`` (1-indexed, inclusive) from ``path``."""
-    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    lines = _split_lines(_read_file(path))
     # Lines are 1-indexed in source spans; clamp to the file bounds so an edit
     # that shrinks the file does not crash mutation detection.
     start = max(0, start_line - 1)
@@ -78,33 +107,51 @@ class Source(Protocol):
 
 @dataclass(frozen=True)
 class FileSpan:
-    """A line range in a tracked file — the unit of file-span provenance."""
+    """A line range in a tracked file — the unit of file-span provenance.
+
+    ``whole_file`` marks an open-ended anchor on the file as a whole: the
+    recorded hash covers the entire baseline text and :meth:`current_hash`
+    covers the entire live working-tree text, so content appended or truncated
+    past the recorded ``end_line`` still counts as a mutation. Bounded spans
+    (the default) only hash and re-read ``start_line..end_line``.
+    """
 
     path: str
     start_line: int
     end_line: int
     content_hash: str
     source_id: str = ""
+    whole_file: bool = False
 
     kind: ClassVar[str] = "file"
 
     def __post_init__(self) -> None:
         if not self.source_id:
-            object.__setattr__(
-                self,
-                "source_id",
-                f"file:{self.path}:{self.start_line}-{self.end_line}",
+            anchor = (
+                f"file:{self.path}:whole"
+                if self.whole_file
+                else f"file:{self.path}:{self.start_line}-{self.end_line}"
             )
+            object.__setattr__(self, "source_id", anchor)
 
     @classmethod
-    def from_file(cls, path: str | Path, start_line: int, end_line: int) -> "FileSpan":
+    def from_file(
+        cls,
+        path: str | Path,
+        start_line: int,
+        end_line: int,
+        *,
+        whole_file: bool = False,
+    ) -> "FileSpan":
         """Build a span by reading and fingerprinting the span's current text."""
         path = str(path)
+        content = _read_file(path) if whole_file else _read_span(path, start_line, end_line)
         return cls(
             path=path,
             start_line=start_line,
             end_line=end_line,
-            content_hash=fingerprint_text(_read_span(path, start_line, end_line)),
+            content_hash=fingerprint_text(content),
+            whole_file=whole_file,
         )
 
     @classmethod
@@ -114,6 +161,8 @@ class FileSpan:
         start_line: int,
         end_line: int,
         baseline_text: str,
+        *,
+        whole_file: bool = False,
     ) -> "FileSpan":
         """Build a span whose ``content_hash`` is the baseline, not the live file.
 
@@ -123,11 +172,17 @@ class FileSpan:
         a database: the baseline is supplied (e.g. from git HEAD) and the
         working tree is re-read at comparison time.
         """
+        content_hash = (
+            fingerprint_text(baseline_text)
+            if whole_file
+            else fingerprint_span(baseline_text, start_line, end_line)
+        )
         return cls(
             path=str(path),
             start_line=start_line,
             end_line=end_line,
-            content_hash=fingerprint_span(baseline_text, start_line, end_line),
+            content_hash=content_hash,
+            whole_file=whole_file,
         )
 
     def current_hash(self) -> str:
@@ -141,7 +196,12 @@ class FileSpan:
         is-a-directory failure.
         """
         try:
-            return fingerprint_text(_read_span(self.path, self.start_line, self.end_line))
+            content = (
+                _read_file(self.path)
+                if self.whole_file
+                else _read_span(self.path, self.start_line, self.end_line)
+            )
+            return fingerprint_text(content)
         except (OSError, UnicodeDecodeError):
             return _SPAN_DELETED_HASH
 

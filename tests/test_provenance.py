@@ -22,6 +22,17 @@ def _write_source(path: Path, body: str) -> None:
     path.write_text(dedent(body).lstrip("\n"), encoding="utf-8")
 
 
+def _snapshot(graph: ClaimDependencyGraph):
+    """Everything a rejected record_claim must leave untouched."""
+    return (
+        sorted((s.source_id, s.content_hash) for s in graph.sources()),
+        [
+            (c.id, c.text, c.grounded_on, c.depends_on, c.status)
+            for c in graph.claims()
+        ],
+    )
+
+
 # --- recording & edges ----------------------------------------------------
 
 
@@ -89,6 +100,89 @@ def test_record_claim_rejects_duplicate_id(tmp_path: Path) -> None:
     record_claim(g, "first.", grounded_on=[span], claim_id="claim_x")
     with pytest.raises(ValueError):
         record_claim(g, "second.", grounded_on=[span], claim_id="claim_x")
+
+
+def test_record_claim_rejected_unknown_dependency_is_atomic(tmp_path: Path) -> None:
+    """A rejected write must not overwrite the stored source baseline."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+    g = ClaimDependencyGraph()
+    old_span = FileSpan.from_file(src, 1, 2)
+    claim = record_claim(g, "f returns 1.", grounded_on=[old_span])
+
+    src.write_text("def f():\n    return 2\n", encoding="utf-8")
+    new_span = FileSpan.from_file(src, 1, 2)
+    before = _snapshot(g)
+
+    with pytest.raises(KeyError):
+        record_claim(
+            g,
+            "f returns 1.",
+            grounded_on=[new_span],
+            depends_on=["claim_missing"],
+        )
+
+    assert _snapshot(g) == before
+    engine = CascadeEngine(g)
+    assert engine.is_mutated(old_span.source_id) is True
+    assert engine.mutated_sources() == [old_span.source_id]
+    assert engine.check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+
+def test_record_claim_rejected_unknown_source_after_new_span_is_atomic(
+    tmp_path: Path,
+) -> None:
+    """An unknown source id rejects before the new span overwrites the baseline."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+    g = ClaimDependencyGraph()
+    old_span = FileSpan.from_file(src, 1, 2)
+    claim = record_claim(g, "f returns 1.", grounded_on=[old_span])
+
+    src.write_text("def f():\n    return 2\n", encoding="utf-8")
+    new_span = FileSpan.from_file(src, 1, 2)
+    before = _snapshot(g)
+
+    with pytest.raises(KeyError):
+        record_claim(
+            g,
+            "f returns 1.",
+            grounded_on=[new_span, "file:unknown.py:1-1"],
+        )
+
+    assert _snapshot(g) == before
+    engine = CascadeEngine(g)
+    assert engine.is_mutated(old_span.source_id) is True
+    assert engine.check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+
+def test_record_claim_rejected_conflicting_claim_id_is_atomic(tmp_path: Path) -> None:
+    """A conflicting explicit claim id rejects before registering new sources."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+    g = ClaimDependencyGraph()
+    old_span = FileSpan.from_file(src, 1, 2)
+    claim = record_claim(g, "f returns 1.", grounded_on=[old_span], claim_id="claim_x")
+
+    src.write_text("def f():\n    return 2\n", encoding="utf-8")
+    new_span = FileSpan.from_file(src, 1, 2)
+    before = _snapshot(g)
+
+    with pytest.raises(ValueError):
+        record_claim(
+            g,
+            "a different conclusion.",
+            grounded_on=[new_span],
+            claim_id="claim_x",
+        )
+
+    assert _snapshot(g) == before
+    engine = CascadeEngine(g)
+    assert engine.is_mutated(old_span.source_id) is True
+    assert engine.check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
 
 
 def test_record_claim_stable_id(tmp_path: Path) -> None:
@@ -251,6 +345,77 @@ def test_toy_agent_grounds_empty_module(tmp_path: Path) -> None:
     assert CascadeEngine(g).check_all() == [claim.id]
 
 
+def test_whole_file_span_detects_content_appended_past_end_line(tmp_path: Path) -> None:
+    """The module span is open-ended; a bounded function span is not."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    whole = FileSpan.from_file(src, 1, 2, whole_file=True)
+    bounded = FileSpan.from_file(src, 1, 2)
+    recorded_whole = whole.current_hash()
+
+    src.write_text(
+        "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n",
+        encoding="utf-8",
+    )
+    assert whole.current_hash() != recorded_whole
+    # The function span only covers lines 1-2; appended content is invisible.
+    assert bounded.current_hash() == bounded.content_hash
+
+
+def test_toy_agent_module_claim_flags_on_appended_content(tmp_path: Path) -> None:
+    from provena.demo.agent import ToyAgent
+
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    g = ToyAgent(source_path=src).run()
+    module_claim = next(c for c in g.claims() if "whole file" in c.text)
+    alpha_claim = next(c for c in g.claims() if "`alpha` is defined" in c.text)
+
+    src.write_text(
+        "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n",
+        encoding="utf-8",
+    )
+    flagged = CascadeEngine(g).check_all()
+
+    assert module_claim.id in flagged
+    assert g.get_claim(module_claim.id).status is ClaimStatus.STALE
+    assert g.get_claim(alpha_claim.id).status is ClaimStatus.FRESH
+
+
+def test_toy_agent_module_claim_flags_when_functionless_source_grows(
+    tmp_path: Path,
+) -> None:
+    from provena.demo.agent import ToyAgent
+
+    src = tmp_path / "constants.py"
+    _write_source(src, "LIMIT = 10\nNAME = 'demo'\n")
+    g = ToyAgent(source_path=src).run()
+    claim = g.claims()[0]
+
+    src.write_text("LIMIT = 10\nNAME = 'demo'\nEXTRA = 1\n", encoding="utf-8")
+    assert CascadeEngine(g).check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+
+def test_toy_agent_span_indices_follow_tokenizer_with_unicode_separator(
+    tmp_path: Path,
+) -> None:
+    """A U+2028 inside a string is content, not a line break for AST spans."""
+    from provena.demo.agent import ToyAgent
+
+    src = tmp_path / "kb.py"
+    baseline = 'x = "a\u2028b"\ndef f():\n    return 1\n'
+    src.write_text(baseline, encoding="utf-8")
+    g = ToyAgent(source_path=src).run()
+    f_claim = next(c for c in g.claims() if "`f` is defined" in c.text)
+    span = g.grounded_sources(f_claim.id)[0]
+    assert (span.start_line, span.end_line) == (2, 3)
+
+    src.write_text('x = "a\u2028b"\ndef f():\n    return 2\n', encoding="utf-8")
+    assert f_claim.id in CascadeEngine(g).check_all()
+    assert g.get_claim(f_claim.id).status is ClaimStatus.STALE
+
+
 # --- trace ----------------------------------------------------------------
 
 
@@ -300,6 +465,25 @@ def test_model_and_web_sources_are_stubbed() -> None:
 
 def test_fingerprint_text_ignores_trailing_whitespace() -> None:
     assert fingerprint_text("x = 1   \n") == fingerprint_text("x = 1\n")
+
+
+def test_fingerprint_text_uses_tokenizer_line_model() -> None:
+    # CRLF and CR are line breaks for Python's tokenizer; normalise them.
+    assert fingerprint_text("a = 1\r\nb = 2\r\n") == fingerprint_text("a = 1\nb = 2\n")
+    assert fingerprint_text("a = 1\rb = 2\r") == fingerprint_text("a = 1\nb = 2\n")
+    # Form feed and Unicode separators are line content, not line breaks.
+    assert fingerprint_text("# note\x0cX = 1\n") != fingerprint_text("# note\nX = 1\n")
+    assert fingerprint_text("a\u2028b\n") != fingerprint_text("a\nb\n")
+
+
+def test_filespan_detects_crlf_edit(tmp_path: Path) -> None:
+    src = tmp_path / "kb.py"
+    src.write_bytes(b"def f():\r\n    return 1\r\n")
+    span = FileSpan.from_file(src, 1, 2)
+    assert span.current_hash() == span.content_hash
+
+    src.write_bytes(b"def f():\r\n    return 2\r\n")
+    assert span.current_hash() != span.content_hash
 
 
 # --- serialization & JSON endpoint (m1: queryable as a graph) -------------

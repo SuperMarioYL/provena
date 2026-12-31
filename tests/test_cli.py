@@ -150,3 +150,117 @@ def test_check_gate_exits_2_when_no_baseline(tmp_path: Path, monkeypatch) -> Non
 
     informational = runner.invoke(app, ["check", "--source", str(src)])
     assert informational.exit_code == 0
+
+
+def test_check_flags_content_appended_past_baseline_eof(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Content appended past the committed EOF must flag the module claim."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    baseline = src.read_text(encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    clean = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert clean.exit_code == 0
+    assert "no stale claims" in clean.stdout
+
+    src.write_text(baseline + "\n\ndef beta():\n    return 2\n", encoding="utf-8")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "whole file" in gated.stdout
+
+    informational = runner.invoke(app, ["check", "--source", str(src)])
+    assert informational.exit_code == 0
+    assert "flagged stale" in informational.stdout
+
+
+def test_check_flags_appended_invalid_python(tmp_path: Path, monkeypatch) -> None:
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    baseline = src.read_text(encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    src.write_text(baseline + "\nthis is not valid python(\n", encoding="utf-8")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "whole file" in gated.stdout
+
+
+def test_check_flags_functionless_source_append(tmp_path: Path, monkeypatch) -> None:
+    src = tmp_path / "constants.py"
+    _write_source(src, "LIMIT = 10\nNAME = 'demo'\n")
+    baseline = src.read_text(encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    src.write_text(baseline + "EXTRA = 1\n", encoding="utf-8")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "whole file" in gated.stdout
+
+
+def test_check_flags_empty_source_gaining_content(tmp_path: Path, monkeypatch) -> None:
+    src = tmp_path / "empty.py"
+    src.write_text("", encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: "")
+
+    clean = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert clean.exit_code == 0
+
+    src.write_text("X = 1\n", encoding="utf-8")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "whole file" in gated.stdout
+
+
+def test_check_inside_span_edit_flags_function_and_module_claims(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    baseline = src.read_text(encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    src.write_text("def alpha():\n    return 2\n", encoding="utf-8")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "`alpha` is defined" in gated.stdout
+    assert "whole file" in gated.stdout
+
+    informational = runner.invoke(app, ["check", "--source", str(src)])
+    assert informational.exit_code == 0
+
+
+def test_check_flags_form_feed_sensitive_edits(tmp_path: Path, monkeypatch) -> None:
+    """Form feed is content, so swapping it for a newline is a real edit."""
+    src = tmp_path / "kb.py"
+    baseline = "# note\x0cX = 1\n"
+    src.write_bytes(baseline.encode("utf-8"))
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    clean = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert clean.exit_code == 0
+
+    src.write_bytes(b"# note\nX = 1\n")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "whole file" in gated.stdout
+
+    src.write_bytes(b"# note\x0cX = 2\n")
+    control = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert control.exit_code == 1
+
+
+def test_check_flags_edit_after_unicode_line_separator(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src = tmp_path / "kb.py"
+    baseline = 'x = "a\u2028b"\ndef f():\n    return 1\n'
+    src.write_text(baseline, encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    src.write_text('x = "a\u2028b"\ndef f():\n    return 2\n', encoding="utf-8")
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 1
+    assert "`f` is defined" in gated.stdout
+    assert "whole file" in gated.stdout

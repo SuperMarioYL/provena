@@ -66,16 +66,17 @@ def record_claim(
     ``source_id`` strings of sources already in the graph. ``depends_on`` is a
     list of claim ids the new conclusion builds on. Returns the stored claim
     (on an identical re-derivation this is the pre-existing node).
+
+    The write is atomic: sources, dependencies and any explicit ``claim_id``
+    conflict are validated before new sources are registered or stored claim
+    statuses change, so a rejected call leaves the graph (and mutation
+    detection) exactly as it was.
     """
-    source_ids: list[str] = []
-    for entry in grounded_on:
-        if isinstance(entry, str):
-            if not graph.has_source(entry):
-                raise KeyError(f"unknown source id: {entry!r}")
-            source_ids.append(entry)
-        else:
-            graph.add_source(entry)
-            source_ids.append(entry.source_id)
+    entries = list(grounded_on)
+    new_sources = [entry for entry in entries if not isinstance(entry, str)]
+    source_ids = [
+        entry if isinstance(entry, str) else entry.source_id for entry in entries
+    ]
 
     dep_ids = tuple(dict.fromkeys(depends_on))  # dedupe, preserve order
     source_tuple = tuple(dict.fromkeys(source_ids))
@@ -89,7 +90,7 @@ def record_claim(
         status=ClaimStatus.FRESH,
         created_at=_now_iso(),
     )
-    return graph.add_claim(claim)
+    return graph.add_claim(claim, sources=new_sources)
 
 
 def trace_provenance(graph: ClaimDependencyGraph, claim_id: str) -> ProvenanceTrace:

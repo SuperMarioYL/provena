@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..core.graph import ClaimDependencyGraph
 from ..core.provenance import record_claim
-from ..core.source import FileSpan
+from ..core.source import FileSpan, line_count
 
 SOURCE_FILE = Path(__file__).resolve().parent / "source.py"
 
@@ -79,7 +79,7 @@ class ToyAgent:
             raise SourceUnavailableError(
                 f"source {self.source_path} is not valid Python: {exc}"
             ) from exc
-        n_lines = len(text.splitlines())
+        n_lines = line_count(text)
 
         func_claims: list[str] = []
         for node in _top_level_functions(tree):
@@ -101,9 +101,16 @@ class ToyAgent:
         # Always recorded: a source with no top-level function still needs one
         # grounded claim, otherwise the graph is empty and `provena check`
         # reports "no stale claims" for a file where nothing was ever verified.
-        # The end line is floored at 1 so an empty file stays sensitive to the
-        # first line of content written into it.
-        span = _span(1, max(1, n_lines), self.source_path, baseline_text)
+        # The span is open-ended (whole_file) so content appended or truncated
+        # past the recorded end line still counts as a mutation; the end line
+        # is kept for display and floored at 1 for an initially empty file.
+        span = _span(
+            1,
+            max(1, n_lines),
+            self.source_path,
+            baseline_text,
+            whole_file=True,
+        )
         record_claim(
             graph,
             text="The module's public surface is grounded on the whole file.",
@@ -126,10 +133,19 @@ def _definition_start(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     return min([node.lineno, *(d.lineno for d in node.decorator_list)])
 
 
-def _span(start: int, end: int, path: Path, baseline_text: str | None) -> FileSpan:
+def _span(
+    start: int,
+    end: int,
+    path: Path,
+    baseline_text: str | None,
+    *,
+    whole_file: bool = False,
+) -> FileSpan:
     if baseline_text is not None:
-        return FileSpan.from_baseline(path, start, end, baseline_text)
-    return FileSpan.from_file(path, start, end)
+        return FileSpan.from_baseline(
+            path, start, end, baseline_text, whole_file=whole_file
+        )
+    return FileSpan.from_file(path, start, end, whole_file=whole_file)
 
 
 def _top_level_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:

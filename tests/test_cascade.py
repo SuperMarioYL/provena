@@ -334,3 +334,35 @@ def test_rederivation_without_new_evidence_stays_stale(tmp_path: Path) -> None:
     record_claim(g, "f returns 1.", grounded_on=[span])
     assert CascadeEngine(g).check_all() == [claim.id]
     assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+
+def test_record_claim_success_after_rejection_adopts_new_baseline(tmp_path: Path) -> None:
+    """A rejected write leaves drift intact; a later valid write adopts it."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+    g = ClaimDependencyGraph()
+    old_span = FileSpan.from_file(src, 1, 2)
+    claim = record_claim(g, "f returns 1.", grounded_on=[old_span])
+
+    src.write_text("def f():\n    return 2\n", encoding="utf-8")
+    new_span = FileSpan.from_file(src, 1, 2)
+    engine = CascadeEngine(g)
+    assert engine.check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+    with pytest.raises(KeyError):
+        record_claim(
+            g,
+            "f returns 1.",
+            grounded_on=[new_span],
+            depends_on=["claim_missing"],
+        )
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+    assert engine.is_mutated(old_span.source_id) is True
+
+    redriven = record_claim(g, "f returns 1.", grounded_on=[new_span])
+    assert redriven.id == claim.id
+    assert redriven.status is ClaimStatus.FRESH
+    assert g.get_source(old_span.source_id).content_hash == new_span.content_hash
+    assert engine.is_mutated(old_span.source_id) is False
+    assert engine.check_all() == []

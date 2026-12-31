@@ -72,22 +72,29 @@ class ClaimDependencyGraph:
         self._sources[source.source_id] = source
         return source
 
-    def add_claim(self, claim: Claim) -> Claim:
+    def add_claim(self, claim: Claim, *, sources: Iterable[Source] = ()) -> Claim:
         """Store a fully-formed claim and wire its edges.
 
-        Validates that every grounded source and every dependency already lives
-        in the graph, so the graph's invariants (no dangling edges) hold by
-        construction. ``provenance.record_claim`` builds the value object and
-        calls this; callers with a pre-built claim may use it directly.
+        ``sources`` are anchors the claim brings with it; they are registered
+        in the same call, after every validation has passed, so a rejected
+        claim never overwrites a stored source baseline (the write is atomic).
+        Validates that every grounded source lives in the graph (or is one of
+        ``sources``) and every dependency already exists, so the graph's
+        invariants (no dangling edges) hold by construction.
+        ``provenance.record_claim`` builds the value object and calls this;
+        callers with a pre-built claim may use it directly.
         """
+        new_sources = list(sources)
+        available = set(self._sources)
+        available.update(source.source_id for source in new_sources)
         for sid in claim.grounded_on:
-            if sid not in self._sources:
+            if sid not in available:
                 raise KeyError(f"claim {claim.id!r} grounds on unknown source {sid!r}")
         for dep in claim.depends_on:
             if dep not in self._claims:
                 raise KeyError(f"claim {claim.id!r} depends on unknown claim {dep!r}")
-        if claim.id in self._claims:
-            existing = self._claims[claim.id]
+        existing = self._claims.get(claim.id)
+        if existing is not None:
             same_conclusion = (
                 existing.text == claim.text
                 and existing.grounded_on == claim.grounded_on
@@ -95,6 +102,10 @@ class ClaimDependencyGraph:
             )
             if not same_conclusion:
                 raise ValueError(f"duplicate claim id: {claim.id!r}")
+        # All validation passed: register the new source copies, then the claim.
+        for source in new_sources:
+            self._sources[source.source_id] = source
+        if existing is not None:
             # Identical re-derivation lands on the stored node (see
             # ``provenance._claim_id``: stable ids exist so re-emitting the
             # same conclusion is a no-op, not a crash). created_at is kept, but
