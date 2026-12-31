@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 import provena
 from provena.cli import app
+from provena.demo.agent import build_demo_graph
 
 runner = CliRunner()
 
@@ -264,3 +265,106 @@ def test_check_flags_edit_after_unicode_line_separator(
     assert gated.exit_code == 1
     assert "`f` is defined" in gated.stdout
     assert "whole file" in gated.stdout
+
+
+def test_trace_reports_stale_against_git_baseline(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """trace reports the same drift status check does, from the same baseline."""
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    baseline = src.read_text(encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    g = build_demo_graph(src, baseline_text=baseline)
+    module_claim = next(c for c in g.claims() if "whole file" in c.text)
+
+    clean = runner.invoke(app, ["trace", module_claim.id, "--source", str(src)])
+    assert clean.exit_code == 0
+    assert f"claim  {module_claim.id}  [fresh]" in clean.stdout
+
+    src.write_text("def alpha():\n    return 2\n", encoding="utf-8")
+    checked = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert checked.exit_code == 1
+    assert module_claim.id in checked.stdout
+
+    traced = runner.invoke(app, ["trace", module_claim.id, "--source", str(src)])
+    assert traced.exit_code == 0
+    assert f"claim  {module_claim.id}  [stale]" in traced.stdout
+    # the alpha claim this module claim depends on is stale too
+    assert "[stale]" in traced.stdout.split("depends_on:")[1]
+
+
+def test_trace_without_baseline_falls_back_to_live_graph(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: None)
+
+    g = build_demo_graph(src)
+    module_claim = next(c for c in g.claims() if "whole file" in c.text)
+    result = runner.invoke(app, ["trace", module_claim.id, "--source", str(src)])
+    assert result.exit_code == 0
+    assert f"claim  {module_claim.id}  [fresh]" in result.stdout
+
+
+def test_trace_unknown_claim_with_baseline_exits_2(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src = tmp_path / "kb.py"
+    _write_source(src, "def alpha():\n    return 1\n")
+    baseline = src.read_text(encoding="utf-8")
+    monkeypatch.setattr("provena.cli._git_head_text", lambda p: baseline)
+
+    result = runner.invoke(app, ["trace", "claim_missing", "--source", str(src)])
+    assert result.exit_code == 2
+    assert "unknown claim id" in result.output + (result.stderr or "")
+
+
+def test_check_git_timeout_takes_no_baseline_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A git timeout is a None baseline (exit 2 gated / exit 0 informational)."""
+    import subprocess
+
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+
+    def _timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="git", timeout=5)
+
+    monkeypatch.setattr("provena.cli.subprocess.run", _timeout)
+
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 2
+    assert "nothing was verified" in gated.stdout
+    assert not isinstance(gated.exception, subprocess.TimeoutExpired)
+
+    informational = runner.invoke(app, ["check", "--source", str(src)])
+    assert informational.exit_code == 0
+    assert "nothing was verified" in informational.stdout
+
+
+def test_check_git_show_timeout_takes_no_baseline_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+
+    class _RevParse:
+        stdout = str(tmp_path) + "\n"
+
+    def _run(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]:
+            return _RevParse()
+        raise subprocess.TimeoutExpired(cmd="git", timeout=5)
+
+    monkeypatch.setattr("provena.cli.subprocess.run", _run)
+
+    gated = runner.invoke(app, ["check", "--source", str(src), "--fail-on-stale"])
+    assert gated.exit_code == 2
+    assert "nothing was verified" in gated.stdout
+    assert not isinstance(gated.exception, subprocess.TimeoutExpired)

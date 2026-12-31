@@ -78,9 +78,10 @@ def _git_head_text(file_path: Path) -> Optional[str]:
 
     The committed version is the natural "grounded-at-recording-time" baseline:
     it needs no database and no custom persistence (out_of_scope: in-memory only).
-    Returns None outside a git repo or when the file is untracked. Raises
-    :class:`SourceUnavailableError` when the file is tracked but its committed
-    content cannot be decoded as UTF-8 text (no usable baseline exists).
+    Returns None outside a git repo, when the file is untracked, or when git
+    cannot answer within the timeout. Raises :class:`SourceUnavailableError`
+    when the file is tracked but its committed content cannot be decoded as
+    UTF-8 text (no usable baseline exists).
     """
     file_path = Path(file_path).resolve()
     try:
@@ -92,7 +93,8 @@ def _git_head_text(file_path: Path) -> Optional[str]:
             check=True,
             timeout=5,
         ).stdout.strip()
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError,
+            subprocess.TimeoutExpired):
         return None
     try:
         rel = file_path.relative_to(repo_root).as_posix()
@@ -107,8 +109,8 @@ def _git_head_text(file_path: Path) -> Optional[str]:
             check=True,
             timeout=5,
         )
-    except subprocess.CalledProcessError:
-        # Untracked file (no HEAD entry) — no baseline to compare against.
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        # Untracked file (no HEAD entry) or a hung git — no baseline.
         return None
     except UnicodeDecodeError as exc:
         raise SourceUnavailableError(
@@ -143,11 +145,23 @@ def trace(
     claim_id: str = typer.Argument(..., help="The claim id to explain."),
     source: Optional[Path] = typer.Option(None, "--source", help="Demo source file."),
 ) -> None:
-    """Show the backward provenance of a claim (its source spans + dependencies)."""
-    g = _graph_or_exit(source)
+    """Show the backward provenance of a claim (its source spans + dependencies).
+
+    Builds the graph from the same git-HEAD baseline as ``provena check`` and
+    reconciles drift status before printing, so a claim ``check`` flagged
+    reports ``[stale]`` here too. Without a git baseline it falls back to the
+    live graph.
+    """
+    src = source or SOURCE_FILE
+    try:
+        baseline = _git_head_text(src)
+    except SourceUnavailableError as exc:
+        raise _unusable_source(exc)
+    g = _graph_or_exit(src, baseline_text=baseline)
     if not g.has_claim(claim_id):
         typer.secho(f"unknown claim id: {claim_id}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)
+    CascadeEngine(g).check_all()
     tr = trace_provenance(g, claim_id)
     typer.echo(f"claim  {tr.claim.id}  [{tr.claim.status.value}]")
     typer.echo(f"  text: {tr.claim.text}")

@@ -366,3 +366,80 @@ def test_record_claim_success_after_rejection_adopts_new_baseline(tmp_path: Path
     assert g.get_source(old_span.source_id).content_hash == new_span.content_hash
     assert engine.is_mutated(old_span.source_id) is False
     assert engine.check_all() == []
+
+
+# --- reverting a source clears the flags it raised ------------------------
+
+
+def test_reverted_source_clears_stale_flag(tmp_path: Path) -> None:
+    """Restoring the source to its recorded bytes clears the stale claims."""
+    from provena.demo.agent import ToyAgent
+
+    src = tmp_path / "source.py"
+    startup = "def a():\n    return 1\n"
+    src.write_text(startup, encoding="utf-8")
+    g = ToyAgent(source_path=src).run()
+    engine = CascadeEngine(g)
+
+    src.write_text("def a():\n    return 2\n", encoding="utf-8")
+    flagged = engine.check_all()
+    assert flagged
+    assert all(c.status is ClaimStatus.STALE for c in g.claims())
+
+    src.write_text(startup, encoding="utf-8")
+    assert engine.mutated_sources() == []
+    assert engine.check_all() == []
+    assert all(c.status is ClaimStatus.FRESH for c in g.claims())
+    assert all(c["status"] == "fresh" for c in g.to_dict()["claims"])
+
+
+def test_check_all_stays_stale_while_drifted_and_reflags_after_revert(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "kb.py"
+    _write_source(src, "def f():\n    return 1\n")
+    g = ClaimDependencyGraph()
+    span = FileSpan.from_file(src, 1, 2)
+    claim = record_claim(g, "f returns 1.", grounded_on=[span])
+    engine = CascadeEngine(g)
+
+    src.write_text("def f():\n    return 2\n", encoding="utf-8")
+    assert engine.check_all() == [claim.id]
+    assert engine.check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+    src.write_text("def f():\n    return 1\n", encoding="utf-8")
+    assert engine.check_all() == []
+    assert g.get_claim(claim.id).status is ClaimStatus.FRESH
+
+    src.write_text("def f():\n    return 3\n", encoding="utf-8")
+    assert engine.check_all() == [claim.id]
+    assert g.get_claim(claim.id).status is ClaimStatus.STALE
+
+
+def test_api_check_and_graph_report_fresh_after_revert(tmp_path: Path) -> None:
+    """POST /api/check reconciles status, so GET /api/graph agrees after revert."""
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from provena.ui.server import create_app
+
+    src = tmp_path / "kb.py"
+    startup = "def f():\n    return 1\n"
+    src.write_text(startup, encoding="utf-8")
+    app = create_app(src, watch=False)
+    client = TestClient(app)
+
+    with client:
+        src.write_text("def f():\n    return 2\n", encoding="utf-8")
+        flagged = client.post("/api/check").json()
+        assert flagged["count"] >= 1
+        assert any(
+            c["status"] == "stale" for c in client.get("/api/graph").json()["claims"]
+        )
+
+        src.write_text(startup, encoding="utf-8")
+        restored = client.post("/api/check").json()
+        assert restored == {"flagged": [], "count": 0}
+        graph = client.get("/api/graph").json()
+        assert all(c["status"] == "fresh" for c in graph["claims"])

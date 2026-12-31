@@ -3,6 +3,49 @@
 All notable changes to this project are recorded here. Versions follow
 [semver](https://semver.org/); the released version is the git tag.
 
+## v0.5.0
+
+Bug-hunt release. Six reproducible defects in the v0.4.0 source are fixed.
+
+### Fixed
+
+- **Appended or truncated content flags the module claim.** The module-level
+  span was fixed at the committed line range and re-read only those lines, so
+  appending a new function past the committed EOF left every span hash matching
+  and `provena check --fail-on-stale` exited 0 on a changed file. `FileSpan`
+  now has an explicit `whole_file` grounding whose hash covers the whole
+  baseline and whose live read covers the working tree to its current EOF;
+  function spans stay bounded to their AST line range
+  (`provena/core/source.py`, `provena/demo/agent.py`).
+- **One tokenizer-aligned line model.** `str.splitlines()` treated form feed
+  and Unicode separators as line breaks and rejoined with `\n`, so swapping a
+  form feed for a newline hashed identically and a U+2028 shifted span indices
+  away from AST line numbers. Hashing and span reads now normalise CRLF/CR and
+  split on LF only (`provena/core/source.py`).
+- **`record_claim` is atomic.** Sources were registered before dependencies
+  and duplicate claim ids were validated, so a rejected call had already
+  overwritten the stored source baseline and erased detected staleness. Every
+  grounded source, dependency and explicit claim-id conflict is now validated
+  before any source is registered or claim status changes
+  (`provena/core/provenance.py`, `provena/core/graph.py`).
+- **Reverting a source clears its stale claims.** `check_all` only ever wrote
+  `stale`, so restoring the exact startup bytes left `mutated_sources()` and
+  `check_all()` empty while the graph still reported stale claims (and
+  `POST /api/check` returned zero flagged next to a red graph). `check_all`
+  now reconciles each claim from the current hashes — stale iff a grounded
+  source is mutated or a dependency is stale — while `mark_source_mutated`
+  keeps returning only newly flagged ids (`provena/core/cascade.py`).
+- **`provena trace` uses the same git-HEAD baseline as `provena check`.**
+  Trace built its graph from the live working tree, so a claim `check` had
+  just flagged printed `[fresh]` immediately afterwards. Trace now builds from
+  the committed baseline when one exists, reconciles drift, and falls back to
+  the live graph when no baseline is available (`provena/cli.py`).
+- **A git timeout takes the no-baseline path.** `subprocess.TimeoutExpired`
+  escaped both handlers in `_git_head_text`, leaking a traceback with exit 1
+  instead of the documented no-baseline behavior (exit 2 gated, exit 0
+  informational, "nothing was verified"). Both `git rev-parse` and
+  `git show` timeouts now return no baseline (`provena/cli.py`).
+
 ## v0.4.0
 
 Bug-hunt release. Four reproducible defects in the v0.3.0 source are fixed, and

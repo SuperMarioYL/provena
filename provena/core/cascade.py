@@ -77,18 +77,51 @@ class CascadeEngine:
         return flagged
 
     def check_all(self) -> list[str]:
-        """Run mutation detection across every source; return flagged claim ids."""
-        flagged: list[str] = []
-        for source in self._graph.sources():
-            flagged.extend(self.mark_source_mutated(source.source_id))
-        return list(dict.fromkeys(flagged))
+        """Reconcile every claim's status from the current source hashes.
 
-    def _flag_subtree(self, claim_id: str) -> list[str]:
-        """Mark ``claim_id`` and its transitive dependents stale (BFS).
+        A claim is stale iff any source it is grounded on is mutated or any
+        claim it depends on is stale; otherwise it is fresh. Status is derived
+        from the live hashes on every pass, so restoring a source to its
+        recorded content clears its claims again instead of leaving them stale
+        forever, while a still-drifted source stays stale across repeated
+        calls.
 
-        Already-stale nodes are skipped (idempotent re-flagging) but still
-        traversed so dependents reachable through them are reached.
+        Returns the ids of all claims that are stale after the pass, in
+        dependency order. ``on_flag`` fires only for claims that transitioned
+        fresh -> stale in this pass.
         """
+        subtrees: list[tuple[str, list[str]]] = []
+        for source in self._graph.sources():
+            source_id = source.source_id
+            if not self.is_mutated(source_id):
+                continue
+            ids: list[str] = []
+            for seed in self._graph.claims_grounded_on(source_id):
+                for cid in self._subtree_ids(seed):
+                    if cid not in ids:
+                        ids.append(cid)
+            if ids:
+                subtrees.append((source_id, ids))
+
+        stale_order = list(dict.fromkeys(cid for _, ids in subtrees for cid in ids))
+        stale = set(stale_order)
+        was_stale = {
+            c.id for c in self._graph.claims() if c.status is ClaimStatus.STALE
+        }
+        for claim in self._graph.claims():
+            desired = ClaimStatus.STALE if claim.id in stale else ClaimStatus.FRESH
+            if claim.status is not desired:
+                self._graph.set_status(claim.id, desired)
+
+        if self._on_flag:
+            for source_id, ids in subtrees:
+                newly_flagged = [cid for cid in ids if cid not in was_stale]
+                if newly_flagged:
+                    self._on_flag(newly_flagged, source_id)
+        return stale_order
+
+    def _subtree_ids(self, claim_id: str) -> list[str]:
+        """``claim_id`` and its transitive dependents in BFS order (no writes)."""
         out: list[str] = []
         seen: set[str] = set()
         queue: deque[str] = deque([claim_id])
@@ -97,11 +130,21 @@ class CascadeEngine:
             if cid in seen:
                 continue
             seen.add(cid)
-            claim = self._graph.get_claim(cid)
-            if claim.status is not ClaimStatus.STALE:
+            out.append(cid)
+            queue.extend(self._graph.direct_dependents(cid))
+        return out
+
+    def _flag_subtree(self, claim_id: str) -> list[str]:
+        """Mark ``claim_id`` and its transitive dependents stale (BFS).
+
+        Already-stale nodes are skipped (idempotent re-flagging) but still
+        traversed so dependents reachable through them are reached.
+        """
+        out: list[str] = []
+        for cid in self._subtree_ids(claim_id):
+            if self._graph.get_claim(cid).status is not ClaimStatus.STALE:
                 self._graph.set_status(cid, ClaimStatus.STALE)
                 out.append(cid)
-            queue.extend(self._graph.direct_dependents(cid))
         return out
 
 
