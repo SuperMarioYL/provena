@@ -66,7 +66,7 @@ source .venv/bin/activate
   <img src="./assets/presentation/process-light.svg" width="960" alt="Process diagram">
 </picture>
 
-Changing the source marks both limit and request claims stale.
+来源变化后，limit 与 request 两条结论都被标为 stale。
 
 ```text
 before: {"limit": "fresh", "request": "fresh"}
@@ -89,6 +89,8 @@ provena graph --json
 provena check
 # CI / pre-commit 阻断：有结论被标记失效时退出码 1，无基线可验证时退出码 2
 provena check --fail-on-stale
+# 查看单条结论的来源与依赖状态
+provena trace <claim_id>
 # Interactive local demo server:
 provena demo
 # 版本查询

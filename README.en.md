@@ -89,6 +89,8 @@ provena graph --json
 provena check
 # CI / pre-commit gate: exit 1 when a claim is flagged stale, 2 when there is no baseline to verify
 provena check --fail-on-stale
+# Inspect one claim's provenance and dependency status
+provena trace <claim_id>
 # Interactive local demo server:
 provena demo
 # Version

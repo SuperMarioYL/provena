@@ -10,7 +10,7 @@ Bug-hunt release. Six reproducible defects in the v0.4.0 source are fixed.
 ### Fixed
 
 - **Appended or truncated content flags the module claim.** The module-level
-  span was fixed at the committed line range and re-read only those lines, so
+  span was pinned to the committed line range and re-read only those lines, so
   appending a new function past the committed EOF left every span hash matching
   and `provena check --fail-on-stale` exited 0 on a changed file. `FileSpan`
   now has an explicit `whole_file` grounding whose hash covers the whole

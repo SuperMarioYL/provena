@@ -1,6 +1,7 @@
 {
   "schema": 1,
-  "source_revision": "f8341f5b673c319394f859c3ba97978b2645d317",
+  "version": "0.5.0",
+  "source_revision": "79b985b061c3ff98fba95706ff50c5da5c1084ad",
   "scope": "A temporary source file changes from limit=10 to limit=20, causing two explicit dependent claims to become stale. No model re-derivation.",
   "steps": [
     {
