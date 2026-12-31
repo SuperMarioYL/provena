@@ -119,6 +119,10 @@
     {
       "en": "The bundled toy agent parses the tracked source as Python. Model-version and web-url sources are modelled interfaces with no live watcher.",
       "zh": "内置玩具代理将来源按 Python 解析；模型版本与网页来源仅为接口建模，没有实时监听。"
+    },
+    {
+      "en": "Automatic re-derivation and broader source adapters are future integration work; the current core owns recording and stale propagation.",
+      "zh": "自动重新推导和更多来源适配属于后续集成；当前核心负责记录与 stale 传播。"
     }
   ],
   "scene": {
@@ -144,8 +148,8 @@
           "zh": "处理过程"
         },
         "body": {
-          "en": "record_claim registers source spans and edges in ClaimDependencyGraph. CascadeEngine compares current source hashes with recorded hashes, then traverses reverse claim dependencies to mark affected conclusions stale. The optional UI displays that state.",
-          "zh": "record_claim 在 ClaimDependencyGraph 中登记来源片段与边；CascadeEngine 比较当前和记录哈希，再沿反向结论依赖遍历，将受影响结论标为 stale。可选 UI 展示这些状态。"
+          "en": "record_claim validates each source, dependency and claim id before registering anything, then stores the claim in ClaimDependencyGraph. CascadeEngine compares current source hashes with the recorded baseline, traverses reverse claim dependencies, and marks affected conclusions stale. check_all reconciles status from current hashes, so reverting a source clears its stale claims; provena trace builds from the same git-HEAD baseline as provena check.",
+          "zh": "record_claim 先校验来源、依赖与结论 ID，再一次性登记，避免被拒绝的调用污染已有基线。CascadeEngine 比较当前来源哈希与记录基线，沿反向结论依赖遍历，将受影响结论标为 stale。check_all 每次按当前哈希重新核对状态，因此把来源恢复到记录内容会清除 stale 标记；provena trace 与 provena check 使用同一份 git HEAD 基线。"
         },
         "image": {
           "light": "/assets/presentation/process-light.svg",
@@ -166,8 +170,8 @@
           "zh": "Provena 的工作方式"
         },
         "body": {
-          "en": "record_claim registers source spans and edges in ClaimDependencyGraph. CascadeEngine compares current source hashes with recorded hashes, then traverses reverse claim dependencies to mark affected conclusions stale. The optional UI displays that state.",
-          "zh": "record_claim 在 ClaimDependencyGraph 中登记来源片段与边；CascadeEngine 比较当前和记录哈希，再沿反向结论依赖遍历，将受影响结论标为 stale。可选 UI 展示这些状态。"
+          "en": "FileSpan grounds a claim on a line range or on the whole file, so appended or truncated content is detected. Function spans stay bounded to their AST line range, and hashing normalises CRLF/CR and splits on LF so span indices match AST line numbers. record_claim stores explicit grounding and dependency edges; CascadeEngine propagates stale status over that graph. The optional UI and JSON output show the same state.",
+          "zh": "FileSpan 将结论关联到行范围或整个文件，因此追加或截断内容也会被发现。函数片段限定在 AST 行范围内，哈希前统一 CRLF/CR 并仅按 LF 分行，使片段索引与 AST 行号一致。record_claim 记录明确的来源关联与依赖边，CascadeEngine 沿图传播 stale 状态；可选 UI 与 JSON 输出展示同一份状态。"
         },
         "image": {
           "light": "/assets/presentation/architecture-light.svg",
@@ -212,8 +216,18 @@
           "zh": "配置"
         },
         "body": {
-          "en": "Use FileSpan.from_file(path, start, end) to capture a source span. record_claim accepts grounded_on source objects or registered IDs and depends_on claim IDs. Integrations should own graph persistence and re-derivation after receiving stale flags.",
-          "zh": "使用 FileSpan.from_file(path, start, end) 捕获来源片段。record_claim 接受 grounded_on 来源对象或已登记 ID，以及 depends_on 结论 ID。集成方应负责图持久化及收到 stale 后的重新推导。"
+          "en": "Use FileSpan.from_file(path, start, end) to capture a source span, or pass whole_file=True to anchor the file as a whole. record_claim accepts grounded_on source objects or registered IDs and depends_on claim IDs. Integrations should own graph persistence and re-derivation after receiving stale flags.",
+          "zh": "使用 FileSpan.from_file(path, start, end) 捕获来源片段，或用 whole_file=True 锚定整个文件。record_claim 接受 grounded_on 来源对象或已登记 ID，以及 depends_on 结论 ID。集成方应负责图持久化及收到 stale 后的重新推导。"
+        }
+      },
+      {
+        "title": {
+          "en": "Recording and status lifecycle",
+          "zh": "记录与状态生命周期"
+        },
+        "body": {
+          "en": "Recording a claim is atomic: a rejected call leaves the graph and its source baselines untouched. check_all derives each claim's status from current hashes on every pass — stale iff a grounded source is mutated or a dependency is stale — so repeated checks keep drifted claims stale and restoring the recorded content clears them.",
+          "zh": "结论记录是原子的：被拒绝的调用不会改动图或已有来源基线。check_all 每次按当前哈希推导每条结论的状态——仅当关联来源已变更或依赖结论为 stale 时才标为 stale——因此重复检查会保持已变更结论的 stale 状态，而恢复记录内容会清除 stale 标记。"
         }
       },
       {
@@ -222,8 +236,8 @@
           "zh": "来源不可读时"
         },
         "body": {
-          "en": "If a tracked source is missing, is not UTF-8 text, or cannot be parsed as Python, the CLI prints one diagnostic line and exits 2 instead of raising a traceback. At the library level a span whose file can no longer be read compares as mutated, so the claims grounded on it are flagged stale. When no git baseline exists — an untracked file, a checkout without the file committed, or the packaged demo source — nothing was verified, so the --fail-on-stale gate exits 2 rather than reporting a pass.",
-          "zh": "若被跟踪来源缺失、不是 UTF-8 文本或无法按 Python 解析，CLI 只输出一行诊断并以退出码 2 结束，不再抛出 traceback。库层面，无法再读取的文件片段按已变更处理，其关联结论会被标为 stale。没有 git 基线时（文件未纳入版本库、检出中缺少该文件提交，或使用包内自带示例来源），没有任何内容被验证，因此 --fail-on-stale 以退出码 2 结束，而不会报告通过。"
+          "en": "If a tracked source is missing, is not UTF-8 text, or cannot be parsed as Python, the CLI prints one diagnostic line and exits 2 instead of raising a traceback. At the library level a span whose file can no longer be read compares as mutated, so the claims grounded on it are flagged stale. When no git baseline exists — an untracked file, a checkout without the file committed, a git timeout, or the packaged demo source — nothing was verified, so the --fail-on-stale gate exits 2 rather than reporting a pass. provena trace uses the same git-HEAD baseline as provena check and falls back to the live graph when no baseline is available.",
+          "zh": "若被跟踪来源缺失、不是 UTF-8 文本或无法按 Python 解析，CLI 只输出一行诊断并以退出码 2 结束，不再抛出 traceback。库层面，无法再读取的文件片段按已变更处理，其关联结论会被标为 stale。没有 git 基线时（文件未纳入版本库、检出中缺少该文件提交、git 超时，或使用包内自带示例来源），没有任何内容被验证，因此 --fail-on-stale 以退出码 2 结束，而不会报告通过。provena trace 与 provena check 使用同一份 git HEAD 基线，没有基线时回退到当前工作区图。"
         }
       },
       {
@@ -235,7 +249,7 @@
           "en": "The CLI exposes the following operations. Commands after the example use your own paths or identifiers.",
           "zh": "CLI 提供以下操作。示例之外的命令需要替换成你的文件路径或标识。"
         },
-        "code": "provena graph --json\nprovena check\n# Interactive local demo server:\nprovena demo"
+        "code": "provena graph --json\nprovena check\n# CI / pre-commit gate: exit 1 when a claim is flagged stale, 2 when there is no baseline to verify\nprovena check --fail-on-stale\n# Inspect one claim's provenance and dependency status\nprovena trace <claim_id>\n# Interactive local demo server:\nprovena demo\n# Version\nprovena --version"
       }
     ]
   }
